@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import argparse
+import bisect
+import csv
 import html
 import json
 import math
@@ -20,9 +22,11 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
-from datetime import datetime, timedelta
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 HOST = "0.0.0.0"
@@ -51,8 +55,12 @@ async function api(url,opt){const r=await fetch(url,opt);const x=await r.json();
 async function refreshLists(){const [f,c]=await Promise.all([api('/api/favorites'),api('/api/cached')]);$('#favorites').innerHTML=f.length?f.map(x=>`<div class="listrow"><button class="fav" onclick="loadStock('${x.code}')"><span>${x.name||x.code}</span><small>${x.code}</small></button><button class="remove" title="移除收藏" onclick="removeFavorite('${x.code}')">×</button></div>`).join(''):'<div class="empty">暂无收藏</div>';$('#cached').innerHTML=c.length?c.map(x=>`<div class="listrow"><button class="fav" onclick="loadStock('${x.code}')"><span>${x.name||x.code}</span><small>${x.code}</small></button><button class="remove" title="删除本地缓存" onclick="removeCache('${x.code}')">×</button></div>`).join(''):'<div class="empty">暂无缓存</div>'}
 async function removeFavorite(code){if(!confirm('移除该收藏股票？'))return;try{await api('/api/favorites/'+code,{method:'DELETE'});if(current?.code===code){current.is_favorite=false;$('#favoriteBtn').textContent='收藏'}await refreshLists();status('已移除收藏。')}catch(e){status(e.message,true)}}
 async function removeCache(code){if(!confirm('删除该股票的本地缓存？下次查看时会重新联网获取。'))return;try{await api('/api/cached/'+code,{method:'DELETE'});await refreshLists();if(current?.code===code)status('当前股票的本地缓存已删除；页面数据仍保留，重新打开时将联网获取。')}catch(e){status(e.message,true)}}
-let timer;$('#search').addEventListener('input',e=>{clearTimeout(timer);const q=e.target.value.trim();if(!q){$('#results').classList.add('hidden');return}timer=setTimeout(()=>search(q),250)});$('#search').addEventListener('keydown',e=>{if(e.key==='Enter'){const q=e.target.value.trim();if(/^\d{6}$/.test(q))loadStock(q)}});async function search(q){try{const xs=await api('/api/search?q='+encodeURIComponent(q));$('#results').innerHTML=xs.map(x=>`<div class="result" onclick="loadStock('${x.code}')"><span>${x.name}</span><small>${x.code} · ${x.market}</small></div>`).join('')||'<div class="empty">未找到A股</div>';$('#results').classList.remove('hidden')}catch(e){status(e.message,true)}}
-async function loadStock(code,force=false){showDashboard();$('#results').classList.add('hidden');status(force?'正在重新拉取同花顺数据…':'正在读取本地缓存或拉取数据…');try{current=await api('/api/financials/'+code+(force?'?refresh=1':''));render();loadProfile(code,false);refreshLists();status(current.warning|| (current.from_cache?'已从本地SQLite缓存读取。':'已从同花顺拉取并保存到本地SQLite。'),Boolean(current.warning))}catch(e){status(e.message,true)}}
+let timer,searchSeq=0,stockSeq=0;
+function directCode(q){if(/^\d{6}$/.test(q))return q;const m=q.match(/^(?:HK\.?)?(\d{1,5})(?:\.HK)?$/i);return m&&Number(m[1])?m[1].padStart(5,'0')+'.HK':null}
+$('#search').addEventListener('input',e=>{clearTimeout(timer);++searchSeq;const q=e.target.value.trim();if(!q){$('#results').classList.add('hidden');return}timer=setTimeout(()=>search(q),250)});
+$('#search').addEventListener('keydown',e=>{if(e.key!=='Enter'||e.isComposing)return;clearTimeout(timer);const q=e.target.value.trim(),code=directCode(q);if(code)loadStock(code);else if(q)search(q)});
+async function search(q){const seq=++searchSeq;try{const xs=await api('/api/search?q='+encodeURIComponent(q));if(seq!==searchSeq)return;$('#results').innerHTML=xs.map(x=>`<div class="result" onclick="loadStock('${x.code}')"><span>${esc(x.name)}</span><small>${esc(x.code)} · ${esc(x.market)}</small></div>`).join('')||'<div class="empty">未找到 A 股或港股股票</div>';$('#results').classList.remove('hidden')}catch(e){if(seq===searchSeq)status(e.message,true)}}
+async function loadStock(code,force=false){const seq=++stockSeq;++searchSeq;clearTimeout(timer);showDashboard();$('#results').classList.add('hidden');status(force?'正在联网刷新财报与行情…':'正在读取本地缓存或联网拉取…');try{const data=await api('/api/financials/'+encodeURIComponent(code)+(force?'?refresh=1':''));if(seq!==stockSeq)return;current=data;render();loadProfile(data.code,false);refreshLists();status(data.warning|| (data.from_cache?'已从本地 SQLite 缓存读取。':'已联网取数并保存到本地 SQLite。'),Boolean(data.warning))}catch(e){if(seq===stockSeq)status(e.message,true)}}
 function showDashboard(){$('#dashboardView').classList.remove('hidden');$('#rankingView').classList.add('hidden');$('#dashboardNav').classList.add('active');$('#rankingNav').classList.remove('active')}
 async function showRankings(){$('#dashboardView').classList.add('hidden');$('#rankingView').classList.remove('hidden');$('#dashboardNav').classList.remove('active');$('#rankingNav').classList.add('active');await loadRankings()}
 async function loadRankings(){const table=$('#rankingTable');table.innerHTML='<tbody><tr><td class="empty">正在计算全部收藏评分…</td></tr></tbody>';try{const data=await api('/api/favorite-rankings?horizon='+rankingHorizon);rankingRows=data.rankings||[];$('#rankingMethod').innerHTML=`<strong>${esc(data.horizon_label||rankingHorizon)}评分方法</strong><br>${esc(data.methodology||'')}<br><span>覆盖率表示该股票可参与计算的指标权重占比；最终分数已按覆盖率轻度折减。</span>`;renderRankings()}catch(e){table.innerHTML=`<tbody><tr><td class="empty">${esc(e.message)}</td></tr></tbody>`;$('#rankingMethod').textContent='评分加载失败。'}}
@@ -89,7 +97,7 @@ function renderForecast(){
  for(let i=0;i<5;i++){let yy=45+i*60,val=max-(max-min)*i/4;h+=`<line class="grid" x1="65" y1="${yy}" x2="935" y2="${yy}"/><text class="chart-label" x="57" y="${yy+4}" text-anchor="end">${val.toFixed(0)}</text>`}
  h+=`<line class="axis" x1="65" y1="285" x2="935" y2="285"/>`;
  if(actual)h+=`<circle cx="${x(0)}" cy="${y(actual)}" r="4" fill="var(--amber)"><title>最新实际不复权股价 ${actual.toFixed(2)}元</title></circle>`;
- methodKeys.forEach(k=>{const m=methods[k];if(!m)return;const pts=[];if(actual)pts.push(`${x(0)},${y(actual)}`);m.prices.forEach((v,i)=>pts.push(`${x(i+1)},${y(v)}`));h+=`<polyline fill="none" stroke="${colors[k]}" stroke-width="2.5" points="${pts.join(' ')}"/>`;m.prices.forEach((v,i)=>{h+=`<circle cx="${x(i+1)}" cy="${y(v)}" r="3.5" fill="${colors[k]}"><title>${yrs[i]}：${m.name} ${v.toFixed(2)}元</title></circle>`})});
+ methodKeys.forEach(k=>{const m=methods[k];if(!m||!m.prices.some(v=>v!=null))return;const pts=[];if(actual)pts.push(`${x(0)},${y(actual)}`);m.prices.forEach((v,i)=>{if(v!=null)pts.push(`${x(i+1)},${y(v)}`)});h+=`<polyline fill="none" stroke="${colors[k]}" stroke-width="2.5" points="${pts.join(' ')}"/>`;m.prices.forEach((v,i)=>{if(v!=null)h+=`<circle cx="${x(i+1)}" cy="${y(v)}" r="3.5" fill="${colors[k]}"><title>${yrs[i]}：${m.name} ${v.toFixed(2)}元</title></circle>`})});
  labels.forEach((lb,i)=>h+=`<text class="chart-label" x="${x(i)}" y="310" text-anchor="middle">${lb}</text>`);
  h+=`<text x="65" y="18" font-size="11" fill="var(--muted)">未来5年股价多模型预测</text><text x="935" y="18" text-anchor="end" font-size="11" fill="var(--amber)">不复权股价（元）</text>`;
  const legend=methodKeys.map(k=>`<span><i style="background:${colors[k]}"></i>${methods[k]?.name||k}</span>`).join('');
@@ -102,6 +110,37 @@ function renderForecast(){
 function renderTable(){const ks=Object.keys(meta);let h='<thead><tr><th>报告期</th>'+ks.map(k=>`<th class="metric-head" data-metric="${k}" title="点击查看指标含义">${meta[k][0]} <span class="info">?</span></th>`).join('')+'</tr></thead><tbody>';for(let i=current.years.length-1;i>=0;i--)h+='<tr><td>'+current.years[i]+'</td>'+ks.map(k=>`<td>${fmt(current.metrics[k]?.[i],k)}</td>`).join('')+'</tr>';$('#table').innerHTML=h+'</tbody>';$('#table').querySelectorAll('th.metric-head').forEach(th=>th.addEventListener('click',()=>showMetricInfo(th.dataset.metric)))}
 $('#refresh').onclick=()=>current&&loadStock(current.code,true);$('#exportBtn').onclick=()=>{if(!current){status('请先选择股票。',true);return}status('正在生成Excel，请稍候…');window.location.href='/api/export/'+current.code;setTimeout(()=>status('Excel已生成并开始下载。'),1200)};$('#favoriteBtn').onclick=async()=>{if(!current)return;try{await api('/api/favorites/'+current.code,{method:current.is_favorite?'DELETE':'POST'});current.is_favorite=!current.is_favorite;render();refreshLists()}catch(e){status(e.message,true)}};$('#rankSearch').addEventListener('input',renderRankings);$('#horizonTabs').querySelectorAll('[data-horizon]').forEach(btn=>btn.onclick=()=>{rankingHorizon=btn.dataset.horizon;rankingSort={key:'rank',dir:1};$('#horizonTabs').querySelectorAll('[data-horizon]').forEach(x=>x.classList.toggle('active',x===btn));loadRankings()});refreshLists();
 </script></body></html>'''
+
+# Retain the shared single-page UI and supply market-aware display labels.
+for old, new in (
+    ('A股财务望远镜', 'A股与港股财务望远镜'),
+    ('输入股票名称或6位代码，如：泸州老窖 / 000568', '输入名称或代码：泸州老窖 / 000568 / 腾讯 / 00700.HK'),
+    (' · 数据来源：同花顺F10 · <span id="updated">', ' · <span id="sourceLabel"></span> · <span id="updated">'),
+    ('<div id="forecastBox"', '<div id="forecastHint" class="status hidden"></div><div id="forecastBox"'),
+    ('${esc(help[k]||\'暂无说明\')}', "${esc((current?.market==='港股'?current.metric_notes?.[k]:null)||help[k]||'暂无说明')}"),
+    ('${esc(formulas[k]||\'直接取自财务报表或公开行情\')}', "${esc(current?.market==='港股'&&k==='dynamic_pe'?'不复权股价÷近12个月每股盈利':formulas[k]||'直接取自财务报表或公开行情')}"),
+    ('${esc(m[1]||\'—\')}', "${esc(metricUnit(k)||m[1]||'—')}"),
+    ('function status(t,bad=false)', "const currencies={CNY:'人民币',HKD:'港元',USD:'美元',EUR:'欧元',SGD:'新元',GBP:'英镑',JPY:'日元',AUD:'澳元'};const currency=c=>currencies[c]||c||'币种未披露';const priceUnit=()=>current?.market==='港股'?currency(current.price_currency):'元';function metricUnit(k){const u=meta[k]?.[1]||(k==='dynamic_pe'?'倍':k.includes('return')?'%':'');if(current?.market!=='港股')return u;const c=currency(k==='dcf_per_share'?current.price_currency:current.financial_currency);return u==='亿元'?'亿'+c:u==='元/股'?c+'/股':u}function status(t,bad=false)"),
+    ('+meta[k][1]}', '+metricUnit(k)}'),
+    ('${x.name||x.code}', '${esc(x.name||x.code)}'),
+    ("$('#code').textContent=d.code;", "$('#code').textContent=d.code+' · '+(d.market||'A股');$('#sourceLabel').textContent=d.market==='港股'?(d.source_label+' · 财报 '+currency(d.financial_currency)+' / 股价 '+priceUnit()):'同花顺F10';"),
+    ('动态市盈率${info(\'dynamic_pe\')}', "${d.market==='港股'?'市盈率（TTM）':'动态市盈率'}${info('dynamic_pe')}"),
+    ("同花顺实时估值 · ${d.quote_time||'最新'}", "${d.market==='港股'?'腾讯行情':'同花顺实时估值'} · ${esc(d.quote_time||'最新')}"),
+    ('${meta[metric][1]}', '${metricUnit(metric)}'),
+    ('不复权收盘价（元）</text>', '不复权收盘价（${esc(priceUnit())}）</text>'),
+    ('不复权股价（元）</text>', '不复权股价（${esc(priceUnit())}）</text>'),
+    ('${Number(v).toFixed(2)}元（', '${Number(v).toFixed(2)}${esc(priceUnit())}（'),
+    ('${actual.toFixed(2)}元</title>', '${actual.toFixed(2)}${esc(priceUnit())}</title>'),
+    ('${v.toFixed(2)}元</title>', '${v.toFixed(2)}${esc(priceUnit())}</title>'),
+    ('${fc.current_eps}元', '${fc.current_eps}${esc(priceUnit())}'),
+    ('${f2(actual)}元', '${f2(actual)}${esc(priceUnit())}'),
+    ("const box=$('#forecastBox'),fc=current.price_forecast;", "const box=$('#forecastBox'),fc=current.price_forecast,hint=$('#forecastHint');hint.classList.toggle('hidden',current.market!=='港股'||!!fc);hint.textContent='股价预测：缺少可比的年度盈利、估值数据或汇率，暂不估算。';"),
+    ('来源：同花顺公司资料、股东研究及公开公司概况 · 更新于', "来源：${esc(p.source_label||'同花顺公司资料、股东研究及公开公司概况')} · 更新于"),
+    ('最新十大股东 · ${esc(p.shareholder_period', "${code.endsWith('.HK')?'最新主要股东':'最新十大股东'} · ${esc(p.shareholder_period"),
+    ("const p=await api('/api/company-profile/'+code+(force?'?refresh=1':''));const rows", "const p=await api('/api/company-profile/'+code+(force?'?refresh=1':''));if(current?.code!==code)return;const rows"),
+    ("catch(e){box.innerHTML=`<div class=\"empty\">公司分析获取失败", "catch(e){if(current?.code!==code)return;box.innerHTML=`<div class=\"empty\">公司分析获取失败"),
+):
+    HTML = HTML.replace(old, new)
 
 
 def db_conn():
@@ -245,8 +284,9 @@ def build_company_analysis(profile, financials):
     gross_margin, net_margin, roe = latest("gross_margin"), latest("net_margin"), latest("roe")
     debt_ratio, dividend_yield = latest("debt_ratio"), latest("dividend_yield")
     status_bits = []
-    if revenue is not None: status_bits.append(f"营业总收入{revenue:.2f}亿元，同比{pct_text(revenue_growth)}")
-    if profit is not None: status_bits.append(f"归母净利润{profit:.2f}亿元，同比{pct_text(profit_growth)}")
+    money_unit = metric_unit(financials, "revenue", "亿元")
+    if revenue is not None: status_bits.append(f"营业总收入{revenue:.2f}{money_unit}，同比{pct_text(revenue_growth)}")
+    if profit is not None: status_bits.append(f"归母净利润{profit:.2f}{money_unit}，同比{pct_text(profit_growth)}")
     if gross_margin is not None: status_bits.append(f"销售毛利率{pct_text(gross_margin)}")
     if net_margin is not None: status_bits.append(f"销售净利率{pct_text(net_margin)}")
     if roe is not None: status_bits.append(f"净资产收益率{pct_text(roe)}")
@@ -294,8 +334,10 @@ def build_company_analysis(profile, financials):
 
 
 def get_company_profile(code, force=False):
-    if not valid_code(code):
-        raise ValueError("请输入有效的6位A股代码")
+    code = normalize_code(code)
+    if not code:
+        raise ValueError("请输入有效的 A 股或港股代码")
+    hk = code.endswith(".HK")
     cached = None
     with DB_LOCK, db_conn() as con:
         row = con.execute("SELECT payload,updated_at FROM company_profiles WHERE code=?", (code,)).fetchone()
@@ -304,8 +346,11 @@ def get_company_profile(code, force=False):
     if cached_payload and cached_payload.get("profile_version") == 3 and not force:
         result = cached_payload; result.update(from_cache=True, updated_at=cached["updated_at"]); return result
     try:
-        result = extract_company_profile(code)
-        result.update(extract_top_shareholders(code))
+        if hk:
+            result = hk_profile(code)
+        else:
+            result = extract_company_profile(code)
+            result.update(extract_top_shareholders(code))
         financials = get_financials(code, False)
         result.update(build_company_analysis(result, financials))
         result["profile_version"] = 3
@@ -433,30 +478,11 @@ def total_return_metrics(code):
     return (cagr if math.isfinite(cagr) else None), (cumulative if math.isfinite(cumulative) else None), first[0], last[0]
 
 
-def build_price_forecast(financials):
-    """基于PE估值法预测未来5年股价区间。
-
-    方法：
-    1. 取近5个完整年度归母净利润，计算历史CAGR作为基准增速；
-    2. 按年衰减因子模拟增速回归长期趋势；
-    3. 用最新报告期年化净利润作为起点，逐年推算乐观/中性/悲观三档EPS；
-    4. 用历史后复权PE分位数（中位数、25%分位、75%分位）作为估值锚；
-    5. 预测股价 = EPS × PE分位值。
-    """
+def a_share_forecast_inputs(financials, annual_profits):
     periods = financials.get("years") or []
     metrics = financials.get("metrics") or {}
-    prices = financials.get("report_prices") or []
-    dynamic_pe = financials.get("dynamic_pe")
     report_dates = financials.get("report_dates") or []
-    annual_indices = [i for i, d in enumerate(report_dates) if d and d.endswith("12-31")][-5:]
-    annual_profits = [metrics.get("net_profit", [None] * len(periods))[i] for i in annual_indices if i < len(metrics.get("net_profit", []))]
-    annual_profits = [p for p in annual_profits if p is not None and p > 0]
-    if len(annual_profits) < 2:
-        return None
-    base_cagr = (annual_profits[-1] / annual_profits[0]) ** (1 / (len(annual_profits) - 1)) - 1
-    base_cagr = max(-0.3, min(0.5, base_cagr))
-
-    latest_period = periods[-1] if periods else "最新"
+    prices = financials.get("report_prices") or []
     latest_profit = metrics.get("net_profit", [None] * len(periods))
     latest_profit_val = latest_profit[-1] if latest_profit and latest_profit[-1] is not None else annual_profits[-1]
     latest_report_date = report_dates[-1] if report_dates else ""
@@ -464,8 +490,7 @@ def build_price_forecast(financials):
         annualized_profit = latest_profit_val
     else:
         annual_profits_all = [metrics.get("net_profit", [None]*len(periods))[i] for i, d in enumerate(report_dates) if d and d.endswith("12-31")]
-        last_annual = annual_profits_all[-1] if annual_profits_all else latest_profit_val
-        annualized_profit = last_annual
+        annualized_profit = annual_profits_all[-1] if annual_profits_all else latest_profit_val
     shares = 14.72
     try:
         prefix = "SH" if (financials.get("code", "")).startswith(("60", "68")) else "SZ"
@@ -474,10 +499,7 @@ def build_price_forecast(financials):
         shares = float(basic.get("REG_CAPITAL", 147190.1463)) / 10000 or 14.72
     except Exception:
         pass
-    base_eps = annualized_profit / shares
-
-    pe_samples = []
-    unadj_prices = []
+    pe_samples, unadj_prices = [], []
     try:
         prefix = "sh" if (financials.get("code", "")).startswith(("60", "68")) else "sz"
         symbol = prefix + financials.get("code", "")
@@ -486,7 +508,7 @@ def build_price_forecast(financials):
         observations = []
         for row in rows:
             try: observations.append((datetime.strptime(row[0], "%Y-%m-%d"), float(row[2])))
-            except: continue
+            except Exception: continue
         observations.sort(key=lambda x: x[0])
         for rd in report_dates:
             target = datetime.strptime(rd, "%Y-%m-%d")
@@ -505,6 +527,46 @@ def build_price_forecast(financials):
             elif rd.endswith("03-31"): annualized_i = profit_i * 4
             if annualized_i > 0:
                 pe_samples.append(p / (annualized_i / shares))
+    return annualized_profit / shares, unadj_prices, pe_samples, shares
+
+
+def build_price_forecast(financials, hk_eps=None, hk_pe_eps=None, hk_fx_now=None):
+    """基于PE估值法预测未来5年股价区间。
+
+    方法：
+    1. 取近5个完整年度归母净利润，计算历史CAGR作为基准增速；
+    2. 按年衰减因子模拟增速回归长期趋势；
+    3. 用最新报告期年化净利润作为起点，逐年推算乐观/中性/悲观三档EPS；
+    4. 用历史后复权PE分位数（中位数、25%分位、75%分位）作为估值锚；
+    5. 预测股价 = EPS × PE分位值。
+    """
+    periods = financials.get("years") or []
+    metrics = financials.get("metrics") or {}
+    prices = financials.get("report_prices") or []
+    dynamic_pe = financials.get("dynamic_pe")
+    report_dates = financials.get("report_dates") or []
+    annual_dates = financials.get("annual_dates")
+    annual_indices = [i for i, d in enumerate(report_dates) if d and (d in annual_dates if annual_dates is not None else d.endswith("12-31"))][-5:]
+    annual_profits = [metrics.get("net_profit", [None] * len(periods))[i] for i in annual_indices if i < len(metrics.get("net_profit", []))]
+    annual_profits = [p for p in annual_profits if p is not None and p > 0]
+    if len(annual_profits) < 2:
+        return None
+    base_cagr = (annual_profits[-1] / annual_profits[0]) ** (1 / (len(annual_profits) - 1)) - 1
+    base_cagr = max(-0.3, min(0.5, base_cagr))
+
+    latest_period = periods[-1] if periods else "最新"
+    if hk_eps is not None:
+        # Use issuer-disclosed EPS, not the A-share default share count.
+        last_eps = hk_eps[annual_indices[-1]]
+        if last_eps is None or last_eps <= 0 or not hk_fx_now:
+            return None
+        base_eps = last_eps * hk_fx_now
+        unadj_prices = prices
+        pe_samples = [prices[i] / hk_pe_eps[i] for i in annual_indices
+                      if i < len(prices) and prices[i] and hk_pe_eps[i] and hk_pe_eps[i] > 0]
+        shares = None
+    else:
+        base_eps, unadj_prices, pe_samples, shares = a_share_forecast_inputs(financials, annual_profits)
     pe_samples = [x for x in pe_samples if x and math.isfinite(x) and x > 0]
     if len(pe_samples) < 3:
         if dynamic_pe and math.isfinite(dynamic_pe):
@@ -529,11 +591,12 @@ def build_price_forecast(financials):
     current_year = int(latest_period[:4]) if latest_period[:4].isdigit() else datetime.now().year
     forecast_years = [str(current_year + i) for i in range(1, 6)]
     forecast = {"years": forecast_years, "scenarios": {}}
+    base_year = int(report_dates[annual_indices[-1]][:4]) if hk_eps is not None else current_year
     for label, params in scenarios.items():
         eps_list, price_list = [], []
-        eps = base_eps
+        eps = base_eps * (1 + params["growth"]) ** (current_year - base_year)
         for _ in forecast_years:
-            eps = eps * (1 + params["growth"])
+            eps *= 1 + params["growth"]
             eps_list.append(round(eps, 4))
             price_list.append(round(eps * params["pe"], 2))
         forecast["scenarios"][label] = {"eps": eps_list, "prices": price_list, "pe": round(params["pe"], 2), "growth": round(params["growth"] * 100, 2)}
@@ -559,22 +622,24 @@ def build_price_forecast(financials):
     dcf_prices = [round(eps * dcf_multiple, 2) for eps in neutral_eps]
 
     # 历史趋势法：按最近5年不复权价格CAGR外推，并将年增速限制在-25%至+25%。
-    recent_prices = [p for p in unadj_prices[-6:] if p is not None and p > 0]
-    latest_actual_price = recent_prices[-1] if recent_prices else (financials.get("latest_price") or 0)
+    recent_prices = [p for p in (unadj_prices[-6:] if hk_eps is None else [unadj_prices[i] for i in annual_indices if i < len(unadj_prices)]) if p is not None and p > 0]
+    latest_actual_price = ((financials.get("latest_price") or (recent_prices[-1] if recent_prices else None)) if hk_eps is not None
+                           else (recent_prices[-1] if recent_prices else financials.get("latest_price"))) or 0
     if len(recent_prices) >= 2:
         history_years = max(1, len(recent_prices) - 1)
         price_cagr = (recent_prices[-1] / recent_prices[0]) ** (1 / history_years) - 1
     else:
         price_cagr = 0.0
     price_cagr = max(-0.25, min(0.25, price_cagr))
-    trend_prices = [round(latest_actual_price * (1 + price_cagr) ** i, 2) for i in range(1, 6)]
+    trend_available = hk_eps is None or (len(recent_prices) >= 2 and latest_actual_price > 0)
+    trend_prices = [round(latest_actual_price * (1 + price_cagr) ** i, 2) for i in range(1, 6)] if trend_available else [None] * 5
 
     methods = {
         "pe": {"name": "PE估值法", "prices": forecast["scenarios"]["neutral"]["prices"], "assumption": f"PE={pe_median:.2f}倍"},
         "peg": {"name": "PEG估值法", "prices": peg_prices, "assumption": f"PEG=1，目标PE={peg_pe:.2f}倍"},
         "dividend": {"name": "股息率法", "prices": dividend_prices, "assumption": f"分红率={payout_ratio*100:.0f}%，目标股息率={target_yield*100:.2f}%"},
         "dcf": {"name": "简化DCF法", "prices": dcf_prices, "assumption": f"折现率={discount_rate*100:.0f}%，永续增长率={terminal_growth*100:.0f}%"},
-        "trend": {"name": "历史趋势法", "prices": trend_prices, "assumption": f"近5年不复权股价CAGR={price_cagr*100:.2f}%"},
+        "trend": {"name": "历史趋势法", "prices": trend_prices, "assumption": f"近5年不复权股价CAGR={price_cagr*100:.2f}%" if trend_available else "缺少可比历史行情，未计入综合区间"},
     }
     composite = []
     for i in range(5):
@@ -588,8 +653,10 @@ def build_price_forecast(financials):
     forecast["pe_low"] = round(pe_low, 2)
     forecast["pe_high"] = round(pe_high, 2)
     forecast["base_cagr"] = round(base_cagr * 100, 2)
-    forecast["shares"] = round(shares, 2)
+    forecast["shares"] = round(shares, 2) if shares is not None else None
     forecast["method"] = "采用PE、PEG、目标股息率、简化DCF和历史趋势五种方法。PE/PEG/股息率/DCF共用中性EPS路径；历史趋势法按近5年不复权股价CAGR外推。"
+    if hk_eps is not None:
+        forecast["method"] += " 港股用公司披露的完整年度 EPS，按汇率折算为报价币种。"
     forecast["disclaimer"] = "模型基于历史数据和固定假设，仅用于情景推演，不构成盈利预测或投资建议；DCF以EPS近似股东自由现金流，结果对假设高度敏感。"
     return forecast
 
@@ -728,8 +795,10 @@ def report_series(data):
     annual = sorted(annual)[-30:]
     latest_date = max((d for d in dates if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(d))), default=None)
     selected = list(annual)
-    if latest_date and latest_date > annual[-1][0]:
+    if latest_date and (not annual or latest_date > annual[-1][0]):
         selected.append((latest_date, dates.index(latest_date)))
+    if not selected:
+        raise ValueError("暂无可用财务报告期")
     titles = [x[0] if isinstance(x, list) else x for x in data["title"][1:]]
     rows = data["report"][1:]
     mapped = {t: [parse_number(rows[n][i]) for _, i in selected] for n, t in enumerate(titles)}
@@ -737,23 +806,485 @@ def report_series(data):
     return labels, [d for d, _ in selected], mapped
 
 
+def normalize_code(code):
+    value = (code or "").strip().upper()
+    if re.fullmatch(r"(?:00|30|60|68|83|87|92)\d{4}", value):
+        return value
+    match = re.fullmatch(r"(?:HK\.?)?(\d{1,5})(?:\.HK)?", value)
+    if match and int(match.group(1)):
+        return match.group(1).zfill(5) + ".HK"
+    return None
+
+
 def valid_code(code):
-    return bool(re.fullmatch(r"(?:00|30|60|68|83|87|92)\d{4}", code or ""))
+    return bool(code and normalize_code(code) == code)
+
+
+HK_REPORT_APIS = (
+    "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+    "https://datacenter.eastmoney.com/api/data/v1/get",
+    "https://datacenter-web.eastmoney.com/api/data/v1/get",
+)
+HK_F10 = "https://emweb.securities.eastmoney.com/PC_HKF10/FinancialAnalysis/index?type=web&code="
+HK_REPORTS = {
+    "income": "RPT_HKF10_FN_INCOME", "balance": "RPT_HKF10_FN_BALANCE",
+    "cash": "RPT_HKSK_FN_CASHFLOW", "equity": "RPT_HKF10_INFO_EQUITY",
+    "dividend": "RPT_HKF10_MAIN_DIVBASIC", "profile": "RPT_HKF10_INFO_ORGPROFILE",
+    "holders": "RPT_HKF10_EQUITYCHG_HOLDER",
+}
+HK_SOURCE_LABEL = "东方财富港股财报 / 腾讯行情"
+
+
+def hk_fetch(url, params=None, encoding="utf-8"):
+    if params:
+        url += "?" + urllib.parse.urlencode(params, safe=",")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=10) as res:
+        return res.read().decode(encoding, errors="replace")
+
+
+def hk_rows(code, dataset, sort="", suffix="", max_pages=32, columns="ALL"):
+    params = {"reportName": HK_REPORTS[dataset], "columns": columns,
+              "filter": f'(SECUCODE="{code}"){suffix}', "source": "F10", "client": "PC",
+              "pageSize": 500, "pageNumber": 1}
+    if sort:
+        params.update(sortColumns=sort, sortTypes=",".join(["-1"] + ["1"] * sort.count(",")))
+    rows = []
+    endpoint = 0
+    for page in range(1, max_pages + 1):
+        params["pageNumber"] = page
+        for step in range(len(HK_REPORT_APIS)):
+            target = (endpoint + step) % len(HK_REPORT_APIS)
+            try:
+                obj = json.loads(hk_fetch(HK_REPORT_APIS[target], params))
+                endpoint = target
+                break
+            except (OSError, ValueError) as exc:
+                if step == len(HK_REPORT_APIS) - 1:
+                    raise ValueError(f"港股数据源暂时无法连接（{dataset}），请稍后重新拉取。") from exc
+        result = obj.get("result") or {}
+        if not obj.get("success") and not result and not any(x in str(obj.get("message")) for x in ("没有相关数据", "无相关数据")):
+            raise ValueError(f"港股数据源暂不可用（{dataset}）")
+        rows.extend(row for row in result.get("data") or [] if row.get("SECUCODE") == code)
+        if page >= (result.get("pages") or 0):
+            break
+    return rows
+
+
+def hk_date(value):
+    val = str(value or "")[:10].replace("/", "-")
+    try:
+        return date.fromisoformat(val).isoformat()
+    except ValueError:
+        return ""
+
+
+def hk_statements(rows, cumulative=False):
+    by_date = {}
+    for row in rows:
+        day = hk_date(row.get("REPORT_DATE"))
+        if not day:
+            continue
+        start = hk_date(row.get("START_DATE"))
+        currency = str(row.get("CURRENCY_CODE") or "").upper()
+        period = str(row.get("DATE_TYPE_CODE") or "")
+        if cumulative:
+            if not start:
+                continue
+            span = (date.fromisoformat(day) - date.fromisoformat(start)).days + 1
+            # Exclude standalone Q2/Q3 readings when the cumulative period is absent.
+            if not {"001": 350, "002": 160, "003": 70, "004": 245}.get(period, 350) <= span <= 380:
+                continue
+            fy_end = hk_date(row.get("ORIG_FISCAL_YEAR"))
+            fiscal_md = str(row.get("FISCAL_YEAR") or "")
+            if fiscal_md and re.fullmatch(r"\d{2}-\d{2}", fiscal_md):
+                if "02-28" <= fiscal_md <= "02-29":
+                    fiscal_md = "02-28"  # handled by the duration check, including leap years
+                else:
+                    year = int(day[:4]) + (day[5:] > fiscal_md)
+                    try:
+                        fiscal_start = date.fromisoformat(f"{year - 1}-{fiscal_md}") + timedelta(days=1)
+                        if abs((date.fromisoformat(start) - fiscal_start).days) > 14:
+                            continue
+                    except ValueError:
+                        pass
+            if period == "001" and fy_end and abs((date.fromisoformat(fy_end) - date.fromisoformat(day)).days) > 14:
+                continue
+        entry = by_date.get(day)
+        if entry is None or (start and entry["start"] and start < entry["start"]):
+            entry = {"start": start, "period": period, "currency": currency, "items": {}, "rows": {}}
+            by_date[day] = entry
+        if entry["start"] != start or entry["period"] != period or entry["currency"] != currency:
+            continue
+        key = str(row.get("STD_ITEM_CODE") or "")
+        value = _finite(row.get("AMOUNT"))
+        if value is not None and key not in entry["items"]:
+            entry["items"][key] = value
+            entry["rows"][key] = row
+    return by_date
+
+
+def hk_series(values, day, max_age=None):
+    days, nums = values
+    i = bisect.bisect_right(days, day) - 1
+    if i < 0 or (max_age is not None and (date.fromisoformat(day) - date.fromisoformat(days[i])).days > max_age):
+        return None, None
+    return nums[i], days[i]
+
+
+def hk_series_from(pairs):
+    return tuple(map(tuple, zip(*sorted(dict(pairs).items())))) if pairs else ((), ())
+
+
+def hk_bars(code, adjusted=False):
+    sym = "hk" + code[:5]
+    path = "hkfqkline/get" if adjusted else "kline/kline"
+    query = f"{sym},month,,,400" + (",hfq" if adjusted else "")
+    obj = json.loads(hk_fetch("https://web.ifzq.gtimg.cn/appstock/app/" + path, {"param": query}))
+    data = (obj.get("data") or {}).get(sym) or {} if obj.get("code") == 0 else {}
+    rows = data.get("hfqmonth" if adjusted else "month") or []
+    return hk_series_from([(hk_date(r[0]), float(r[2])) for r in rows
+                           if len(r) > 2 and hk_date(r[0]) and (_finite(r[2]) or 0) > 0])
+
+
+def hk_quote(code):
+    raw = hk_fetch("https://qt.gtimg.cn/q=hk" + code[:5], encoding="gbk")
+    match = re.search(r'="([^"]*)"', raw)
+    bits = match.group(1).split("~") if match else []
+    if len(bits) <= 75 or bits[2] != code[:5] or (_finite(bits[3]) or 0) <= 0:
+        return {}
+    price, pe = _finite(bits[3]), _finite(bits[57])
+    return {"name": bits[1], "price": price, "pe": pe if pe and pe > 0 else None,
+            "time": bits[30], "date": hk_date(bits[30]), "currency": bits[75]}
+
+
+HK_FX_CACHE = {}
+HK_FX_LOCK = threading.Lock()
+
+
+def hk_fx_history(currencies, start):
+    currencies = set(currencies) - {"EUR", ""}
+    if not currencies:
+        return {}
+    try:
+        with HK_FX_LOCK:
+            if HK_FX_CACHE.get("day") != date.today():
+                tree = ET.fromstring(hk_fetch("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist.xml"))
+                pairs = {}
+                for node in tree.iter():
+                    day = node.get("time")
+                    if not day:
+                        continue
+                    for item in node:
+                        c, value = item.get("currency"), _finite(item.get("rate"))
+                        if c and value and value > 0:
+                            pairs.setdefault(c, []).append((day, value))
+                if not pairs:
+                    raise ValueError("历史汇率数据为空")
+                HK_FX_CACHE.update(day=date.today(), currencies={c: hk_series_from(v) for c, v in pairs.items()})
+            return {c: series for c, series in HK_FX_CACHE["currencies"].items() if c in currencies}
+    except Exception:
+        pass
+    url = "https://data-api.ecb.europa.eu/service/data/EXR/D." + "+".join(sorted(currencies)) + ".EUR.SP00.A"
+    data = hk_fetch(url, {"startPeriod": start, "format": "csvdata", "detail": "dataonly"})
+    result = {}
+    for row in csv.DictReader(StringIO(data)):
+        day, value = hk_date(row.get("TIME_PERIOD")), _finite(row.get("OBS_VALUE"))
+        if day and value and value > 0:
+            result.setdefault(row["CURRENCY"], []).append((day, value))
+    return {c: hk_series_from(pairs) for c, pairs in result.items()}
+
+
+def hk_spot_fx(source, target, day):
+    if source == target and source:
+        return 1.0
+    if not re.fullmatch(r"[A-Z]{3}", source or "") or not re.fullmatch(r"[A-Z]{3}", target or "") or not day:
+        return None
+    pairs = (source + target, target + source)
+    try:
+        raw = hk_fetch("https://qt.gtimg.cn/q=" + ",".join("wh" + pair for pair in pairs), encoding="gbk")
+        for pair, content in re.findall(r'v_wh([A-Z]{6})="([^"]*)"', raw):
+            bits = content.split("~")
+            if len(bits) < 6 or pair not in pairs:
+                continue
+            stamp = bits[5]
+            rate = _finite(bits[3])
+            dated = hk_date(f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}")
+            if dated and rate and rate > 0 and abs((date.fromisoformat(day) - date.fromisoformat(dated)).days) <= 5:
+                return rate if pair == pairs[0] else 1 / rate
+    except Exception:
+        pass
+    return None
+
+
+def hk_fx_rate(history, source, target, day):
+    if source and source == target:
+        return 1.0
+    if not day:
+        return None
+    s = 1 if source == "EUR" else hk_series(history.get(source, ((), ())), day, 7)[0]
+    t = 1 if target == "EUR" else hk_series(history.get(target, ((), ())), day, 7)[0]
+    return t / s if s and t else None
+
+
+def hk_cash_events(rows):
+    events, seen = [], set()
+    for row in rows:
+        day = hk_date(row.get("DIVIDEND_DATE"))
+        plan = str(row.get("PLAN_EXPLAIN") or "")
+        if str(row.get("IS_BFP")) != "0" or not day or (day, plan) in seen:
+            continue
+        seen.add((day, plan))
+        sign = re.search(r"(?:每股派|相当于)\s*(?:港元|港币|港幣|HKD)\s*([\d.]+)", plan)
+        if not sign:
+            sign = re.search(r"每股(?:现金股息|派息|派)\s*([\d.]+)\s*(?:港元|港币|港幣|HKD)", plan)
+        if sign and (_finite(sign.group(1)) or 0) > 0:
+            events.append((day, float(sign.group(1))))
+        elif re.search(r"每股派|现金股息", plan) and not re.search(r"分派.{0,15}(?:股份|实物)", plan):
+            events.append((day, None))  # unknown cash amount prevents fabricating a complete yield
+    return events
+
+
+def hk_yield(events, day, price, currency, history):
+    if events is None or not day or not price or not currency:
+        return None
+    begin = (date.fromisoformat(day) - timedelta(days=365)).isoformat()
+    total = 0.0
+    for payment, cash in events:
+        if begin < payment <= day:
+            fx = hk_fx_rate(history, "HKD", currency, payment)
+            if cash is None or fx is None:
+                return None
+            total += cash * fx
+    return total / price
+
+
+def hk_profile(code):
+    suffix = f'(@REPORT_DATE=max(SECUCODE="{code}"))'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        org_job = pool.submit(hk_rows, code, "profile", max_pages=1)
+        holder_job = pool.submit(hk_rows, code, "holders", "REPORT_DATE,HOLDER_NAME", suffix, 1)
+        org = next(iter(org_job.result()), None)
+        if not org:
+            raise ValueError("暂无该港股的公司资料")
+        try:
+            holders = holder_job.result()
+        except Exception:
+            holders = []
+    period = max((hk_date(row.get("REPORT_DATE")) for row in holders), default="")
+    holders = sorted((r for r in holders if hk_date(r.get("REPORT_DATE")) == period and "股东" in str(r.get("EQUITY_TYPE"))),
+                     key=lambda r: _finite(r.get("TOTAL_SHARES_RATIO")) or 0, reverse=True)
+    output, seen = [], set()
+    for row in holders:
+        name = row.get("HOLDER_NAME")
+        if not name or name in seen or len(output) >= 10:
+            continue
+        seen.add(name)
+        shares, ratio, change = (_finite(row.get(k)) for k in ("TOTAL_SHARES", "TOTAL_SHARES_RATIO", "SHARES_CHG_RATIO"))
+        output.append({"name": name, "shares": f"{shares:,.0f}" if shares is not None else "—",
+                       "ratio": f"{ratio:.4f}%" if ratio is not None else "—", "change": "—",
+                       "change_ratio": f"{change:+.2f}%" if change is not None else "—",
+                       "share_type": row.get("SHARES_TYPE") or "—"})
+    return {"summary": str(org.get("ORG_PROFILE") or "").strip(), "introduction": str(org.get("ORG_PROFILE") or "").strip(),
+            "business": org.get("MAIN_BUSINESS") or "", "products": org.get("INDUSTRY_TYPE") or org.get("BELONG_INDUSTRY") or "",
+            "registered_address": org.get("REG_ADDRESS"), "office_address": org.get("ADDRESS"),
+            "region": org.get("REG_PLACE"), "website": org.get("ORG_WEB"), "source_label": "东方财富港股公司概况和股东披露",
+            "top_shareholders": output, "shareholder_period": period or None,
+            "shareholder_summary": f"港股按公开披露列出主要股东，共 {len(output)} 位；不是完整持有人名册，不足十位不补齐。"}
+
+
+def build_hk_financials(code):
+    columns = "SECUCODE,SECURITY_NAME_ABBR,REPORT_DATE,START_DATE,FISCAL_YEAR,ORIG_FISCAL_YEAR,DATE_TYPE_CODE,CURRENCY_CODE,STD_ITEM_CODE,ITEM_NAME,AMOUNT,YOY_RATIO,ORG_TYPE"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        income_job = pool.submit(hk_rows, code, "income", "REPORT_DATE,STD_ITEM_CODE", columns=columns)
+        balance_job = pool.submit(hk_rows, code, "balance", "REPORT_DATE,STD_ITEM_CODE", columns=columns.replace("START_DATE,", ""))
+        cash_job = pool.submit(hk_rows, code, "cash", "REPORT_DATE,STD_ITEM_CODE", columns=columns)
+        eq_job = pool.submit(hk_rows, code, "equity", "CHANGE_DATE", max_pages=6)
+        div_job = pool.submit(hk_rows, code, "dividend")
+        raw_job, hfq_job = pool.submit(hk_bars, code), pool.submit(hk_bars, code, True)
+        quote_job = pool.submit(hk_quote, code)
+        income = hk_statements(income_job.result(), True)
+        if not income or not any(v["items"] for v in income.values()):
+            raise ValueError("没有找到可用的港股利润表；请核对股票代码。人民币双柜台可改搜同一公司的港币柜台。")
+        failures = []
+        def optional(job, default, name):
+            try:
+                return job.result()
+            except Exception:
+                failures.append(name)
+                return default
+        balance = hk_statements(optional(balance_job, [], "资产负债表"))
+        cash = hk_statements(optional(cash_job, [], "现金流量表"), True)
+        equity = optional(eq_job, [], "历史股本")
+        events = optional(div_job, None, "分红")
+        events = hk_cash_events(events) if events is not None else None
+        bars = optional(raw_job, ((), ()), "不复权行情")
+        adjusted = optional(hfq_job, ((), ()), "后复权行情")
+        quote = optional(quote_job, {}, "最新报价")
+    all_dates = sorted(d for d, r in income.items() if r["items"])
+    yearly = [d for d in all_dates if income[d]["period"] == "001"][-30:]
+    dates = yearly + ([all_dates[-1]] if all_dates[-1] not in yearly else [])
+    latest, last = dates[-1], income[dates[-1]]
+    info = next(iter(last["rows"].values()))
+    financial_currency = last["currency"]
+    price_currency = quote.get("currency") or ("HKD" if not code.startswith("8") else "")
+    quote_day = quote.get("date") or (bars[0][-1] if bars[0] else None)
+    current_price = quote.get("price") or (bars[1][-1] if bars[1] else None)
+    try:
+        fx = hk_fx_history({financial_currency, price_currency, "HKD", "CNY"},
+                           (date.fromisoformat(dates[0]) - timedelta(days=10)).isoformat())
+    except Exception:
+        fx = {}
+        failures.append("历史汇率")
+    fx_now = hk_fx_rate(fx, financial_currency, price_currency, quote_day) or hk_spot_fx(financial_currency, price_currency, quote_day)
+    fcf_cny_rate = hk_fx_rate(fx, financial_currency, "CNY", latest)
+    all_shares = hk_series_from([(hk_date(r.get("CHANGE_DATE")), r) for r in reversed(equity) if hk_date(r.get("CHANGE_DATE"))])
+    def ratio(n, d):
+        return n / d if n is not None and d is not None and d > 0 else None
+    def unit(n):
+        return n / 100000000 if n is not None else None
+    def get(row, *keys):
+        return next((row[k] for k in keys if k in row), None)
+    def yoy(row, keys):
+        record = get(row["rows"], *keys) or {}
+        value = _finite(record.get("YOY_RATIO"))
+        return value / 100 if value is not None else None
+    def contract_amount(entry, currency):
+        if entry.get("currency") != currency:
+            return None
+        for key, source in entry["rows"].items():
+            if source.get("ITEM_NAME") in ("合同负债", "合约负债"):
+                return entry["items"].get(key)
+        return None
+    rev_keys = ("004001001", "001003999", "002003999", "003001001", "004001999")
+    profit_keys = ("004025002", "001025002", "002025002", "003025002")
+    report_prices, price_dates, labels, eps_hkd, actual_eps = [], [], [], [], []
+    metrics = {}
+    for day in dates:
+        row = income[day]; p = row["items"]
+        b_row, c_row = balance.get(day, {}), cash.get(day, {})
+        b = b_row.get("items", {}) if b_row.get("currency") == row["currency"] else {}
+        c = c_row.get("items", {}) if c_row.get("currency") == row["currency"] and c_row.get("start") == row["start"] else {}
+        bank = str(next(iter(row["rows"].values())).get("ORG_TYPE")) in {"001", "002", "003"}
+        rev, profit, gross = get(p, *rev_keys), get(p, *profit_keys), p.get("004007999")
+        eps = get(p, "004027002", "001027002", "002027002", "003027002")
+        assets, debt = get(b, "004009999", "001001999", "002001999", "003001999"), get(b, "004025999", "001002999", "002002999", "003002999")
+        parent_equity = get(b, "004030999", "001009999", "002009999", "003009999")
+        total_equity, cash_balance = b.get("004036999"), b.get("004002010")
+        start = date.fromisoformat(row["start"])
+        prev_date = (start - timedelta(days=1)).isoformat()
+        before = balance.get(prev_date, {})
+        prev_b = before.get("items", {}) if before.get("currency") == row["currency"] else {}
+        previous_equity = get(prev_b, "004030999", "001009999", "002009999", "003009999")
+        avg_eq = (parent_equity + previous_equity) / 2 if parent_equity is not None and previous_equity is not None else None
+        recv, prev_recv = b.get("004002003"), prev_b.get("004002003")
+        recv_days = ratio((recv + prev_recv) / 2 * ((date.fromisoformat(day) - start).days + 1), rev) if recv is not None and prev_recv is not None else None
+        debt_parts = [b[k] for k in ("004011010", "004020001", "004020007", "004020018") if k in b and b[k] >= 0]
+        interest_debt = sum(debt_parts) if debt_parts and not bank else None
+        op_profit, tax, pretax, interest = (p.get(k) for k in ("004010999", "004012001", "004011999", "004011201"))
+        tax_rate = ratio(tax, pretax)
+        roic = ratio(op_profit * (1 - tax_rate), total_equity + interest_debt - cash_balance) if all(x is not None for x in (op_profit, tax_rate, total_equity, interest_debt, cash_balance)) and 0 <= tax_rate <= 1 else None
+        # Do not equate generic deferred income with contract liabilities.
+        contracts = contract_amount(b_row, row["currency"])
+        prior_annual_day = str(int(day[:4]) - 1) + day[4:]
+        contracts_base = contract_amount(balance.get(prior_annual_day, {}), row["currency"])
+        contracts_yoy = ratio(contracts, contracts_base)
+        capex = sum(abs(c[k]) for k in ("005005", "005007") if k in c) if "005005" in c or "005007" in c else None
+        ocf = c.get("003999")
+        shares, _ = hk_series(all_shares, day)
+        shares = shares or {}
+        total_shares, hk_shares = _finite(shares.get("TOTAL_SHARES")), _finite(shares.get("HK_SHARES"))
+        price, price_date = hk_series(bars, day, 40)
+        price_in_books = hk_fx_rate(fx, price_currency, row["currency"], price_date)
+        eps_rate = hk_fx_rate(fx, row["currency"], price_currency, price_date)
+        ev = (price * total_shares * price_in_books + interest_debt - cash_balance
+              if not bank and price and total_shares and total_shares == hk_shares and price_in_books
+              and interest_debt is not None and cash_balance is not None else None)
+        amount_ok = bool(financial_currency and row["currency"] == financial_currency)
+        item = {"revenue": unit(rev) if amount_ok else None, "revenue_growth": yoy(row, rev_keys),
+                "net_profit": unit(profit) if amount_ok else None, "net_profit_growth": yoy(row, profit_keys), "deducted_profit": None,
+                "gross_margin": ratio(gross, rev), "net_margin": ratio(profit, rev), "roe": ratio(profit, avg_eq),
+                "operating_cash_flow": ratio(ocf, total_shares) if amount_ok else None, "receivable_days": recv_days,
+                "contract_liability": unit(contracts) if amount_ok else None,
+                "contract_liability_growth": contracts_yoy - 1 if contracts_yoy is not None else None, "ocf_to_profit": ratio(ocf, profit),
+                "free_cash_flow": unit(ocf - capex) if amount_ok and ocf is not None and capex is not None else None,
+                "roic": roic, "capital_expenditure": unit(capex) if amount_ok else None,
+                "interest_debt_ratio": ratio(interest_debt, assets),
+                "interest_coverage": ratio(pretax + abs(interest), abs(interest)) if pretax is not None and interest is not None and not bank else None,
+                "debt_ratio": ratio(debt, assets), "enterprise_value": unit(ev) if amount_ok else None,
+                "dcf_per_share": None, "dividend_yield": hk_yield(events, quote_day, current_price, price_currency, fx) if day == latest else hk_yield(events, price_date, price, price_currency, fx)}
+        for key, value in item.items():
+            metrics.setdefault(key, []).append(value)
+        labels.append(day[:4] if day in yearly else day + {"002": " 中报", "003": " 一季报", "004": " 三季报"}.get(row["period"], ""))
+        report_prices.append(price); price_dates.append(price_date)
+        eps_hkd.append(eps * eps_rate if eps is not None and eps_rate else None)
+        actual_eps.append(eps if amount_ok else None)
+    return_period, total_return, cagr = [None, None], None, None
+    if len(adjusted[0]) > 1:
+        first, end = adjusted[0][0], adjusted[0][-1]
+        years = (date.fromisoformat(end) - date.fromisoformat(first)).days / 365.2425
+        if years > 0:
+            multiple = adjusted[1][-1] / adjusted[1][0]
+            return_period, total_return, cagr = [first, end], multiple - 1, multiple ** (1 / years) - 1
+    payload = {"schema_version": 1, "market": "港股", "code": code, "name": info.get("SECURITY_NAME_ABBR") or quote.get("name") or code,
+               "years": labels, "report_dates": dates, "annual_dates": yearly, "metrics": metrics,
+               "financial_currency": financial_currency, "price_currency": price_currency, "fx_fcf_cny": fcf_cny_rate,
+               "report_prices": report_prices, "price_dates": price_dates, "latest_price": current_price,
+               "quote_time": quote.get("time") or quote_day, "dynamic_pe": quote.get("pe"),
+               "total_return_cagr": cagr, "historical_total_return": total_return, "total_return_period": return_period,
+               "source": HK_F10 + "HK." + code[:5], "source_label": HK_SOURCE_LABEL}
+    notes = {"operating_cash_flow": "经营现金流÷报告期末总股本。",
+             "dividend_yield": "过去365天按派息日统计已实施现金分红，除以同期不复权收盘价；实物分派不计入。",
+             "dynamic_pe": "腾讯行情市盈率（TTM），不是 A 股看板同花顺的年化动态市盈率。",
+             "capital_expenditure": "取港股现金流量表中可识别的固定资产及无形资产购建现金支出；未披露则留空。",
+             "interest_debt_ratio": "按港股报表中可识别的短期贷款、长期贷款、债券及融资性票据计算，银行等不适用留空。",
+             "enterprise_value": "按港股不复权股价及历史股本估算，按价格日期汇率折回财报币种；股本可能包含库存股。A/H 等多市场股本不能单用港股价计算，暂留空。",
+             "total_return_cagr": "腾讯港股后复权月线计算，按行情覆盖起点至最新点，不保证覆盖上市首日。",
+             "roic": "税后营业利润÷（总权益＋可识别有息负债－现金等价物）。"}
+    payload["metric_notes"] = notes
+    forecast = build_price_forecast(payload, hk_eps=actual_eps, hk_pe_eps=eps_hkd, hk_fx_now=fx_now)
+    if forecast:
+        payload["price_forecast"] = forecast
+        neutral_growth = forecast["scenarios"]["neutral"]["growth"] / 100
+        cashflows = [forecast["current_eps"] * (1 + neutral_growth) ** i for i in range(1, 6)]
+        metrics["dcf_per_share"][-1] = round(sum(v / 1.1 ** i for i, v in enumerate(cashflows, 1)) + cashflows[-1] * 1.03 / .07 / 1.1 ** 5, 2)
+    if failures:
+        payload["warning"] = "港股部分数据源暂不可用：" + "、".join(failures) + "；缺失项留空。"
+    return payload
 
 
 def get_financials(code, force=False):
-    if not valid_code(code):
-        raise ValueError("请输入有效的6位A股代码")
+    code = normalize_code(code)
+    if not code:
+        raise ValueError("请输入有效的 A 股或港股代码")
+    hk = code.endswith(".HK")
+    if hk and code.startswith("8"):
+        raise ValueError("当前支持港币等常规交易柜台；人民币双柜台请搜索同一公司的港币代码。")
     cached = None
     with DB_LOCK, db_conn() as con:
         row = con.execute("SELECT * FROM stocks WHERE code=?", (code,)).fetchone()
         if row:
             cached = dict(row)
     cached_payload = json.loads(cached["payload"]) if cached else None
-    cache_current = cached_payload and cached_payload.get("schema_version") == 14
-    if cache_current and not force:
+    cache_current = cached_payload and cached_payload.get("schema_version") == (1 if hk else 14)
+    if cache_current and not force and not (hk and cached_payload.get("warning")):
         payload = cached_payload
         payload.update(from_cache=True, updated_at=cached["updated_at"])
+    elif hk:
+        try:
+            payload = build_hk_financials(code)
+            if payload.get("warning") and cache_current and not cached_payload.get("warning"):
+                raise ValueError(payload["warning"])
+            now = datetime.now().strftime("%Y-%m-%d %H:%M")
+            with DB_LOCK, db_conn() as con:
+                con.execute("INSERT INTO stocks(code,name,payload,updated_at) VALUES(?,?,?,?) ON CONFLICT(code) DO UPDATE SET name=excluded.name,payload=excluded.payload,updated_at=excluded.updated_at",
+                            (code, payload["name"], json.dumps(payload, ensure_ascii=False, allow_nan=False), now))
+            payload.update(from_cache=False, updated_at=now)
+        except Exception:
+            if not cached_payload:
+                raise
+            payload = cached_payload
+            payload.update(from_cache=True, updated_at=cached["updated_at"], warning="港股刷新未完整成功，已保留上次缓存。")
     else:
         try:
             name, data = extract_main(code)
@@ -833,6 +1364,24 @@ def get_financials(code, force=False):
     return payload
 
 
+CURRENCY_LABELS = {"CNY": "人民币", "HKD": "港元", "USD": "美元", "EUR": "欧元", "SGD": "新元", "GBP": "英镑", "JPY": "日元", "AUD": "澳元"}
+
+
+def currency_label(code):
+    return CURRENCY_LABELS.get(code, code or "币种未披露")
+
+
+def metric_unit(data, key, unit):
+    if data.get("market") != "港股":
+        return unit
+    currency = data.get("price_currency") if key == "dcf_per_share" else data.get("financial_currency")
+    if unit == "亿元":
+        return "亿" + currency_label(currency)
+    if unit == "元/股":
+        return currency_label(currency) + "/股"
+    return unit
+
+
 def generate_excel_export(code):
     """生成当前股票完整Excel工作簿，返回(xlsx字节, 文件名)。"""
     from openpyxl import Workbook
@@ -890,6 +1439,10 @@ def generate_excel_export(code):
 
     periods = data.get("years", [])
     metrics = data.get("metrics", {})
+    hk = data.get("market") == "港股"
+    price_unit = currency_label(data.get("price_currency")) if hk else "元"
+    money_unit = metric_unit(data, "revenue", "亿元")
+    pe_label = "市盈率（TTM）" if hk else "动态市盈率"
     metric_defs = [
         ("revenue", "营业总收入", "亿元", False), ("revenue_growth", "营业收入增速", "%", True),
         ("net_profit", "归母净利润", "亿元", False), ("net_profit_growth", "净利润增速", "%", True),
@@ -903,20 +1456,23 @@ def generate_excel_export(code):
         ("enterprise_value", "企业价值EV", "亿元", False), ("dcf_per_share", "未来现金流折现", "元/股", False), ("debt_ratio", "资产负债率", "%", True),
         ("dividend_yield", "股息率（最新期TTM）", "%", True),
     ]
+    metric_defs = [(k, name, metric_unit(data, k, u), pct) for k, name, u, pct in metric_defs]
 
     # 仪表盘
     ws = wb.create_sheet("仪表盘")
-    setup(ws, f"{data.get('name', code)}（{code}）财务仪表盘", f"导出时间：{datetime.now():%Y-%m-%d %H:%M}｜数据来源：同花顺F10及公开行情")
+    source_label = data.get("source_label") or "同花顺F10及公开行情"
+    bases = f"｜财报：{currency_label(data.get('financial_currency'))}｜股价：{price_unit}" if hk else ""
+    setup(ws, f"{data.get('name', code)}（{code}）财务仪表盘", f"导出时间：{datetime.now():%Y-%m-%d %H:%M}｜数据来源：{source_label}{bases}")
     latest = len(periods) - 1
     cards = [
-        ("营业总收入", metrics.get("revenue", [None])[-1], "亿元", False),
+        ("营业总收入", metrics.get("revenue", [None])[-1], money_unit, False),
         ("营业收入增速", metrics.get("revenue_growth", [None])[-1], "%", True),
-        ("归母净利润", metrics.get("net_profit", [None])[-1], "亿元", False),
+        ("归母净利润", metrics.get("net_profit", [None])[-1], money_unit, False),
         ("净利润增速", metrics.get("net_profit_growth", [None])[-1], "%", True),
         ("销售毛利率", metrics.get("gross_margin", [None])[-1], "%", True),
         ("净资产收益率", metrics.get("roe", [None])[-1], "%", True),
         ("股息率TTM", metrics.get("dividend_yield", [None])[-1], "%", True),
-        ("动态市盈率", data.get("dynamic_pe"), "倍", False),
+        (pe_label, data.get("dynamic_pe"), "倍", False),
         ("复合年化总收益率", data.get("total_return_cagr"), "%", True),
         ("历史累计总收益率", data.get("historical_total_return"), "%", True),
     ]
@@ -945,15 +1501,15 @@ def generate_excel_export(code):
     for i,p in enumerate(periods, start+1):
         ws.cell(i,1,p); ws.cell(i,2,(metrics.get("revenue") or [None]*len(periods))[i-start-1]); ws.cell(i,3,(metrics.get("net_profit") or [None]*len(periods))[i-start-1]); ws.cell(i,4,(data.get("report_prices") or [None]*len(periods))[i-start-1])
         for c in range(1,5): value_style(ws.cell(i,c))
-    chart = LineChart(); chart.title = "营业收入、归母净利润与不复权股价趋势"; chart.y_axis.title = "财务指标（亿元）"; chart.x_axis.title = "报告期"; chart.height=9; chart.width=22
+    chart = LineChart(); chart.title = "营业收入、归母净利润与不复权股价趋势"; chart.y_axis.title = f"财务指标（{money_unit}）"; chart.x_axis.title = "报告期"; chart.height=9; chart.width=22
     chart.add_data(Reference(ws,min_col=2,max_col=3,min_row=start,max_row=start+len(periods)),titles_from_data=True)
     chart.set_categories(Reference(ws,min_col=1,min_row=start+1,max_row=start+len(periods)))
-    chart2 = LineChart(); chart2.y_axis.axId=200; chart2.y_axis.title="股价（元）"; chart2.y_axis.crosses="max"; chart2.add_data(Reference(ws,min_col=4,min_row=start,max_row=start+len(periods)),titles_from_data=True)
+    chart2 = LineChart(); chart2.y_axis.axId=200; chart2.y_axis.title=f"股价（{price_unit}）"; chart2.y_axis.crosses="max"; chart2.add_data(Reference(ws,min_col=4,min_row=start,max_row=start+len(periods)),titles_from_data=True)
     chart += chart2; ws.add_chart(chart,"F13")
 
     # 财务明细
     ws = wb.create_sheet("财务明细"); setup(ws, f"{data.get('name',code)} 财务指标明细", "最近30个完整年度 + 最新报告期")
-    heads = ["报告期"] + [x[1] + (f"（{x[2]}）" if x[2] else "") for x in metric_defs] + ["不复权收盘价（元）","价格日期"]
+    heads = ["报告期"] + [x[1] + (f"（{x[2]}）" if x[2] else "") for x in metric_defs] + [f"不复权收盘价（{price_unit}）","价格日期"]
     for j,h in enumerate(heads,1): ws.cell(4,j,h); header(ws.cell(4,j)); ws.column_dimensions[get_column_letter(j)].width = 16 if j>1 else 14
     for i,p in enumerate(periods,5):
         ws.cell(i,1,p); value_style(ws.cell(i,1))
@@ -971,13 +1527,13 @@ def generate_excel_export(code):
             ws.cell(i,1,p); ws.cell(i,2,(metrics.get(key) or [None]*len(periods))[i-row-1]); ws.cell(i,3,(data.get("report_prices") or [None]*len(periods))[i-row-1])
             value_style(ws.cell(i,1)); value_style(ws.cell(i,2),pct); value_style(ws.cell(i,3))
         ch=LineChart(); ch.title=f"{label} 与股价"; ch.y_axis.title=f"{label}（{unit}）"; ch.height=7; ch.width=17; ch.add_data(Reference(ws,min_col=2,min_row=row,max_row=row+len(periods)),titles_from_data=True); ch.set_categories(Reference(ws,min_col=1,min_row=row+1,max_row=row+len(periods)))
-        ch2=LineChart(); ch2.y_axis.axId=200+idx; ch2.y_axis.title="不复权股价（元）"; ch2.y_axis.crosses="max"; ch2.add_data(Reference(ws,min_col=3,min_row=row,max_row=row+len(periods)),titles_from_data=True); ch+=ch2
+        ch2=LineChart(); ch2.y_axis.axId=200+idx; ch2.y_axis.title=f"不复权股价（{price_unit}）"; ch2.y_axis.crosses="max"; ch2.add_data(Reference(ws,min_col=3,min_row=row,max_row=row+len(periods)),titles_from_data=True); ch+=ch2
         anchor_col=5+(idx%2)*9; anchor_row=4+(idx//2)*16; ws.add_chart(ch,f"{get_column_letter(anchor_col)}{anchor_row}")
         row += len(periods)+3
     for c,w in {"A":14,"B":18,"C":18}.items(): ws.column_dimensions[c].width=w
 
     # 股价预测
-    ws = wb.create_sheet("股价预测"); setup(ws, f"{data.get('name',code)} 未来5年股价预测", "PE、PEG、股息率、DCF、历史趋势五种方法｜不复权股价口径")
+    ws = wb.create_sheet("股价预测"); setup(ws, f"{data.get('name',code)} 未来5年股价预测", f"PE、PEG、股息率、DCF、历史趋势五种方法｜不复权股价（{price_unit}）")
     fc=data.get("price_forecast") or {}; years=fc.get("years") or []; methods=fc.get("methods") or {}; keys=["pe","peg","dividend","dcf","trend"]
     heads=["年度"]+[methods.get(k,{}).get("name",k) for k in keys]+["综合低值","综合高值","综合中位"]
     for j,h in enumerate(heads,1): ws.cell(4,j,h); header(ws.cell(4,j)); ws.column_dimensions[get_column_letter(j)].width=18
@@ -986,11 +1542,11 @@ def generate_excel_export(code):
         for j,k in enumerate(keys,2): ws.cell(i,j,((methods.get(k) or {}).get("prices") or [None]*len(years))[i-5]); value_style(ws.cell(i,j))
         comp=(fc.get("composite") or [{}]*len(years))[i-5]; ws.cell(i,7,comp.get("low")); ws.cell(i,8,comp.get("high")); ws.cell(i,9,comp.get("median")); [value_style(ws.cell(i,c)) for c in range(7,10)]
     if years:
-        ch=LineChart(); ch.title="五种方法股价预测"; ch.y_axis.title="预测股价（元）"; ch.height=10; ch.width=22; ch.add_data(Reference(ws,min_col=2,max_col=6,min_row=4,max_row=4+len(years)),titles_from_data=True); ch.set_categories(Reference(ws,min_col=1,min_row=5,max_row=4+len(years))); ws.add_chart(ch,"A12")
+        ch=LineChart(); ch.title="五种方法股价预测"; ch.y_axis.title=f"预测股价（{price_unit}）"; ch.height=10; ch.width=22; ch.add_data(Reference(ws,min_col=2,max_col=6,min_row=4,max_row=4+len(years)),titles_from_data=True); ch.set_categories(Reference(ws,min_col=1,min_row=5,max_row=4+len(years))); ws.add_chart(ch,"A12")
     r=6+len(years); ws.cell(r,1,"预测方法与假设"); header(ws.cell(r,1)); ws.merge_cells(start_row=r,start_column=1,end_row=r,end_column=9)
     for k in keys:
         r+=1; ws.merge_cells(start_row=r,start_column=1,end_row=r,end_column=9); ws.cell(r,1,f"{methods.get(k,{}).get('name',k)}：{methods.get(k,{}).get('assumption','')}"); ws.cell(r,1).font=Font(name="Arial",color=muted); ws.cell(r,1).alignment=Alignment(wrap_text=True)
-    r+=1; ws.merge_cells(start_row=r,start_column=1,end_row=r,end_column=9); ws.cell(r,1,fc.get("disclaimer","")); ws.cell(r,1).font=Font(name="Arial",color=red,italic=True); ws.cell(r,1).alignment=Alignment(wrap_text=True)
+    r+=1; ws.merge_cells(start_row=r,start_column=1,end_row=r,end_column=9); ws.cell(r,1,fc.get("disclaimer", "港股缺少同币种 EPS、估值锚或有效汇率时不估算。" if hk else "")); ws.cell(r,1).font=Font(name="Arial",color=red,italic=True); ws.cell(r,1).alignment=Alignment(wrap_text=True)
 
     # 公司分析
     ws = wb.create_sheet("公司分析"); setup(ws, f"{data.get('name',code)} 公司与经营分析", f"分析期：{profile.get('analysis_period','最新')}｜资料更新：{profile.get('updated_at','')}")
@@ -1049,6 +1605,9 @@ def _rank_values(payload, key, annual=False, count=None):
 
 
 def _rank_latest(payload, key):
+    if payload.get("market") == "港股":
+        values = (payload.get("metrics") or {}).get(key) or []
+        return _finite(values[-1]) if values else None
     values = _rank_values(payload, key)
     return values[-1] if values else None
 
@@ -1112,8 +1671,15 @@ def favorite_rankings(horizon):
             median = _finite(item.get("median")) if isinstance(item, dict) else None
             ups.append(median / base - 1 if median is not None and base and base > 0 else None)
         fcf_now = _rank_latest(payload, "free_cash_flow")
+        fcf_sign = fcf_now
+        if payload.get("market") == "港股":
+            # Compare the absolute FCF factor in RMB, without treating missing FX as 1:1.
+            fcf_now = _finite((payload.get("metrics") or {}).get("free_cash_flow", [None])[-1])
+            fcf_sign = fcf_now
+            rate = _finite(payload.get("fx_fcf_cny"))
+            fcf_now = fcf_now * rate if fcf_now is not None and rate and rate > 0 else None
         record = {
-            "code": row["code"], "name": row["name"] or row["code"],
+            "code": row["code"], "name": row["name"] or row["code"], "fcf_sign": fcf_sign,
             "rev_now": _rank_latest(payload, "revenue_growth"), "np_now": _rank_latest(payload, "net_profit_growth"),
             "roe_now": _rank_latest(payload, "roe"), "roic_now": _rank_clip(_rank_latest(payload, "roic"), -.2, .6),
             "ocf_now": _rank_clip(_rank_latest(payload, "ocf_to_profit"), -1, 2), "fcf_now": fcf_now,
@@ -1159,7 +1725,7 @@ def favorite_rankings(horizon):
         tags = []
         if horizon == "1y":
             if record["np_now"] is not None and record["np_now"] < 0: score -= min(15, abs(record["np_now"]) * 20); tags.append("利润负增长")
-            if record["fcf_now"] is not None and record["fcf_now"] < 0: score -= 5; tags.append("自由现金流为负")
+            if record["fcf_sign"] is not None and record["fcf_sign"] < 0: score -= 5; tags.append("自由现金流为负")
             if record["ocf_now"] is not None and record["ocf_now"] < .5: score -= 5; tags.append("现金含量偏低")
             if record["pe"] is not None and record["pe"] > 60: score -= 5; tags.append("高估值")
             if record["forecast_disp"] is not None and record["forecast_disp"] > 1: score -= 3; tags.append("预测分歧大")
@@ -1179,31 +1745,47 @@ def favorite_rankings(horizon):
     display_labels = {"1y": "近1年", "5y": "近5年", "10y": "近10年"}
     for rank, record in enumerate(records, 1):
         result.append({key: record.get(key) for key in ("code", "name", "score", "coverage", "risk_tags", "growth", "quality", "cashflow", "valuation")} | {"rank": rank})
-    methodology = "各指标在当前全部收藏股中计算百分位，增长、资本回报、现金流、负债/偿息、估值及预测回报按期限加权；缺失指标不计入分母，覆盖率对最终得分作15%的轻度折减，并应用透明风险扣分。银行等行业缺失毛利率、合同负债等字段不会按零分处理。"
+    methodology = "各指标在当前全部收藏股中计算百分位，增长、资本回报、现金流、负债/偿息、估值及预测回报按期限加权；缺失指标不计入分母，覆盖率对最终得分作15%的轻度折减，并应用透明风险扣分。银行等行业缺失毛利率、合同负债等字段不会按零分处理。港股自由现金流绝对额折人民币后参与评分；港股用市盈率TTM，A股仍用原动态市盈率。"
     return {"horizon": horizon, "horizon_label": display_labels[horizon], "count": len(result), "rankings": result, "display_metrics": {"growth": "增长百分位", "quality": "资本质量百分位", "cashflow": "现金流百分位", "valuation": "估值/回报百分位"}, "methodology": methodology}
 
 
 def search_stocks(query):
-    q = query.strip()
-    if re.fullmatch(r"\d{6}", q):
-        if not valid_code(q):
-            return []
-        with DB_LOCK, db_conn() as con:
-            r = con.execute("SELECT code,name FROM stocks WHERE code=?", (q,)).fetchone()
-        if r:
-            return [{"code": q, "name": r["name"], "market": "A股"}]
-        raw = json.loads(fetch(SEARCH_API.format(query=urllib.parse.quote(q))))
-        items = (raw.get("QuotationCodeTable") or {}).get("Data") or []
-        return [{"code": str(x.get("Code")), "name": x.get("Name") or q, "market": x.get("SecurityTypeName") or "A股"}
-                for x in items if str(x.get("Code")) == q and x.get("Classify") == "AStock"][:1]
-    raw = json.loads(fetch(SEARCH_API.format(query=urllib.parse.quote(q))))
-    items = (raw.get("QuotationCodeTable") or {}).get("Data") or []
-    out = []
-    for x in items:
-        code = str(x.get("Code", ""))
-        if re.fullmatch(r"\d{6}", code) and x.get("Classify") == "AStock":
-            out.append({"code": code, "name": x.get("Name") or code, "market": x.get("SecurityTypeName") or "A股"})
-    return out[:10]
+    q = query.strip()[:80]
+    if not q:
+        return []
+    exact = normalize_code(q)
+    with DB_LOCK, db_conn() as con:
+        local = (con.execute("SELECT code,name FROM stocks WHERE code=?", (exact,)).fetchall() if exact else
+                 con.execute("SELECT code,name FROM stocks WHERE instr(lower(name),lower(?))>0 LIMIT 10", (q,)).fetchall())
+    found = {r["code"]: {"code": r["code"], "name": r["name"],
+                         "market": "港股" if r["code"].endswith(".HK") else "A股"} for r in local}
+    if exact and found:
+        return list(found.values())
+    params = {"client": "web", "clientType": "webSuggest", "clientVersion": "lastest",
+              "pageIndex": 1, "pageSize": 24, "keyword": exact.split(".")[0] if exact else q}
+    if exact and exact.endswith(".HK"):
+        params["securityFilter"] = 6
+    try:
+        url = "https://search-codetable.eastmoney.com/codetable/search/web?" + urllib.parse.urlencode(params)
+        payload = json.loads(fetch(url))
+        if str(payload.get("code")) != "0":
+            raise ValueError("证券搜索数据源暂不可用")
+        for item in payload.get("result") or []:
+            raw, types = str(item.get("code") or ""), item.get("securityType") or []
+            market = item.get("securityTypeName") or ""
+            if item.get("market") == 116 and 102 in types and re.fullmatch(r"\d{5}", raw) and not raw.startswith("8") and not str(item.get("shortName") or "").endswith("-R"):
+                code = raw + ".HK"
+            elif market.endswith("A") and re.fullmatch(r"\d{6}", raw) and valid_code(raw):
+                code = raw
+            else:
+                continue
+            if exact and code != exact:
+                continue
+            found[code] = {"code": code, "name": item.get("shortName") or code, "market": market}
+    except Exception:
+        if not found:
+            raise ValueError("证券搜索数据源暂不可用，可输入股票代码后回车直达。")
+    return list(found.values())[:16]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1223,14 +1805,14 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/search":
                 self.send_json(search_stocks(urllib.parse.parse_qs(p.query).get("q", [""])[0]))
             elif path.startswith("/api/financials/"):
-                code = path.rsplit("/", 1)[-1]; force = urllib.parse.parse_qs(p.query).get("refresh") == ["1"]
+                code = normalize_code(urllib.parse.unquote(path.rsplit("/", 1)[-1])); force = urllib.parse.parse_qs(p.query).get("refresh") == ["1"]
                 self.send_json(get_financials(code, force))
             elif path.startswith("/api/company-profile/"):
-                code = path.rsplit("/", 1)[-1]; force = urllib.parse.parse_qs(p.query).get("refresh") == ["1"]
+                code = normalize_code(urllib.parse.unquote(path.rsplit("/", 1)[-1])); force = urllib.parse.parse_qs(p.query).get("refresh") == ["1"]
                 self.send_json(get_company_profile(code, force))
             elif path.startswith("/api/export/"):
-                code = path.rsplit("/", 1)[-1]
-                if not valid_code(code): raise ValueError("无效的A股代码")
+                code = normalize_code(urllib.parse.unquote(path.rsplit("/", 1)[-1]))
+                if not valid_code(code): raise ValueError("无效的 A 股或港股代码")
                 content, filename = generate_excel_export(code)
                 encoded = urllib.parse.quote(filename)
                 self.send_response(200)
@@ -1255,9 +1837,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             if self.path.startswith("/api/favorites/"):
-                code = self.path.rsplit("/", 1)[-1]
+                code = normalize_code(urllib.parse.unquote(self.path.rsplit("/", 1)[-1]))
                 if not valid_code(code):
-                    raise ValueError("无效的A股代码")
+                    raise ValueError("无效的 A 股或港股代码")
                 with DB_LOCK, db_conn() as con:
                     stock = con.execute("SELECT 1 FROM stocks WHERE code=?", (code,)).fetchone()
                     if not stock:
@@ -1269,9 +1851,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         try:
-            code = self.path.rsplit("/", 1)[-1]
+            code = normalize_code(urllib.parse.unquote(self.path.rsplit("/", 1)[-1]))
             if not valid_code(code):
-                raise ValueError("无效的A股代码")
+                raise ValueError("无效的 A 股或港股代码")
             if self.path.startswith("/api/favorites/"):
                 with DB_LOCK, db_conn() as con: con.execute("DELETE FROM favorites WHERE code=?", (code,))
                 self.send_json({"ok": True})
